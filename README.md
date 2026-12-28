@@ -59,4 +59,8 @@ son API traite cet enregistrement comme un « Enregistrer sous ». Quand tu fais
 détecte et enregistre aussitôt dans l'original, à condition d'être encore ouvert. Le fichier autosave est
 écrasé à chaque fois : ce n'est pas un historique de versions.
 
+## License
+
+Free and open source software under the [GNU General Public License](LICENSE), version 3 or later (GPL-3.0-or-later). You can use, study, share and change it. Versions you distribute must stay under the same license, with their source code. There is no warranty. The program includes open source Rust libraries: see [THIRD-PARTY.txt](THIRD-PARTY.txt).
+
 Independent project for Resolume Arena.

@@ -1,6 +1,8 @@
 [package]
 name = "resolume_autosave"
-version = "1.0.0"
+version = "1.0.1"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/Elbartovj/resolume-autosave"
 edition = "2021"
 
 [dependencies]
