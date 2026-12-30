@@ -2,7 +2,7 @@
 
 **English** · [Français](#français)
 
-Saves your Resolume Arena composition automatically, one second after each change, to a separate
+Saves your Resolume Arena composition automatically, one second after your last action in Resolume, to a separate
 `<composition>_autosave.avc` file next to the original. Small Windows console program written in Rust.
 
 [Download for Windows x64](https://github.com/Elbartovj/resolume-autosave/releases/latest/download/Resolume-AutoSave-x64.zip)
@@ -21,8 +21,13 @@ The program waits for Resolume and reconnects by itself. The executable is unsig
   saving to another path as a “Save As”. When you press Ctrl + S, the program notices it and saves to the
   original file right away. This only works while the program is running.
 - The autosave file is overwritten each time. It is not a version history.
-- Clip positions are ignored. Parameters that keep moving for about 15 seconds (LFOs, automation) are
-  ignored for the rest of the connection.
+- It never listens to Resolume. As long as a program keeps Resolume's WebSocket open, Resolume sends it the
+  whole composition on every change, and with a large composition the picture freezes meanwhile (0.5 to 0.7 s
+  measured with 46 MB). Versions 1.0.x did this. Saving itself caused no dropped frame in the same test.
+- It notices clicks, keys and the mouse wheel in the Resolume window, without reading which keys are pressed (except Ctrl + S).
+  Changes made by MIDI, OSC or another program are saved by the safety save, once a minute.
+- Fixed in 1.1.0: a Ctrl + S within 1.5 seconds of an autosave was not copied to the original file.
+- It has to run on the same computer as Resolume.
 - Compositions that were never saved, and the examples in Program Files, are skipped.
 - The path of the composition comes from `Documents\Resolume Arena\Preferences\config.xml`.
 - Messages in the console are in French. Tested with Resolume Arena 7.29.
@@ -33,11 +38,11 @@ The program waits for Resolume and reconnects by itself. The executable is unsig
 | --- | --- | --- |
 | `--port N` | Port of the Resolume web server | 8080 |
 | `--host H` | Host | 127.0.0.1 |
-| `--debounce MS` | Quiet time before saving | 1000 |
-| `--max-wait MS` | Longest wait after a change | 5000 |
-| `--ignore TEXT` | Ignore parameters whose path contains TEXT (repeatable) | |
+| `--debounce MS` | Quiet time after your last action before saving | 1000 |
+| `--max-wait MS` | Longest wait while you keep working | 5000 |
+| `--every MS` | Safety save when you do nothing, 0 = never | 60000 |
 | `--config FILE` | Path of Resolume's `config.xml` | |
-| `-v` | Show every change | |
+| `-v` | Show detected activity | |
 
 ## Build
 
@@ -47,7 +52,7 @@ The program is `target\release\resolume_autosave.exe`. Building needs the Window
 
 ## Français
 
-Enregistre automatiquement ta composition Resolume Arena, une seconde après chaque changement, dans un
+Enregistre automatiquement ta composition Resolume Arena, une seconde après ta dernière action, dans un
 fichier à part `<composition>_autosave.avc`, à côté de l'original.
 
 1. Dans Resolume : Preferences > Webserver, active **Webserver & REST API** (port 8080).
@@ -59,8 +64,12 @@ son API traite cet enregistrement comme un « Enregistrer sous ». Quand tu fais
 détecte et enregistre aussitôt dans l'original, à condition d'être encore ouvert. Le fichier autosave est
 écrasé à chaque fois : ce n'est pas un historique de versions.
 
+**Depuis la version 1.1.0,** le programme n'écoute plus Resolume, car toute écoute fait figer l'image à chaque
+changement avec une grosse composition. Il repère tes clics et tes touches dans la fenêtre de Resolume, sans lire
+lesquelles (sauf Ctrl + S), et sauvegarde aussi une fois par minute pour ce qui change par MIDI ou OSC (`--every`).
+
 ## License
 
-Free and open source software under the [GNU General Public License](LICENSE), version 3 or later (GPL-3.0-or-later). You can use, study, share and change it. Versions you distribute must stay under the same license, with their source code. There is no warranty. The program includes open source Rust libraries: see [THIRD-PARTY.txt](THIRD-PARTY.txt).
+Free and open source software under the [GNU General Public License](LICENSE), version 3 or later (GPL-3.0-or-later). You can use, study, share and change it. Versions you distribute must stay under the same license, with their source code. There is no warranty. The program only uses the Rust standard library: see [THIRD-PARTY.txt](THIRD-PARTY.txt).
 
 Independent project for Resolume Arena.

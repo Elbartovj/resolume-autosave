@@ -1,8 +1,13 @@
 //! Resolume AutoSave
 //!
-//! Écoute le WebSocket de Resolume (aucun polling) et sauvegarde la composition dans
-//! `<nom>_autosave.avc`, à côté de l'originale, à chaque changement. Le fichier
-//! autosave est écrasé à chaque fois ; l'original n'est jamais touché par l'autosave.
+//! Sauvegarde la composition dans `<nom>_autosave.avc`, à côté de l'originale, après
+//! chaque clic ou touche dans Resolume, et une fois par minute pour le reste (MIDI,
+//! OSC, timeline). Le fichier autosave est écrasé à chaque fois ; l'original n'est
+//! jamais touché par l'autosave.
+//!
+//! Resolume n'est jamais écouté : dès qu'un programme ouvre son WebSocket, il lui
+//! renvoie toute la composition à chaque changement et l'image se fige (0,5 s pour
+//! 46 Mo). La sauvegarde, elle, ne fige rien.
 //!
 //! Particularité de l'API Resolume : sauvegarder vers un autre chemin agit comme un
 //! « Enregistrer sous ». Après un autosave, Resolume pointe donc sur le fichier
@@ -10,17 +15,13 @@
 //! écrit dans le fichier autosave : le programme le détecte et réenregistre aussitôt
 //! vers l'original. Un Ctrl+S met donc toujours l'original à jour.
 
-use serde_json::Value;
-use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
-use tungstenite::protocol::WebSocketConfig;
-use tungstenite::{Message, WebSocket};
 
 const SUFFIX: &str = "_autosave";
-const TICK: Duration = Duration::from_millis(200);
+const TICK: Duration = Duration::from_millis(50);
 
 // ───────────────────────────── Configuration ─────────────────────────────
 
@@ -29,7 +30,7 @@ struct Cfg {
     port: u16,
     debounce: Duration,
     max_wait: Duration,
-    ignore: Vec<String>,
+    every: Duration,
     config_xml: PathBuf,
     verbose: bool,
 }
@@ -41,7 +42,7 @@ fn parse_args() -> Cfg {
         port: 8080,
         debounce: Duration::from_millis(1000),
         max_wait: Duration::from_millis(5000),
-        ignore: vec!["/transport/position".into()],
+        every: Duration::from_secs(60),
         config_xml: Path::new(&home).join(r"Documents\Resolume Arena\Preferences\config.xml"),
         verbose: false,
     };
@@ -53,7 +54,8 @@ fn parse_args() -> Cfg {
             "--port" => c.port = val().parse().unwrap_or_else(|_| die("port invalide")),
             "--debounce" => c.debounce = ms(&val()),
             "--max-wait" => c.max_wait = ms(&val()),
-            "--ignore" => c.ignore.push(val()),
+            "--every" => c.every = ms(&val()),
+            "--ignore" => drop(val()), // ancienne option, sans objet
             "--config" => c.config_xml = PathBuf::from(val()),
             "-v" | "--verbose" => c.verbose = true,
             "-h" | "--help" => {
@@ -61,11 +63,11 @@ fn parse_args() -> Cfg {
                     "resolume_autosave [options]\n\
                      \x20 --port N         port du webserver Resolume (défaut 8080)\n\
                      \x20 --host H         hôte (défaut 127.0.0.1)\n\
-                     \x20 --debounce MS    attente sans changement avant de sauver (défaut 1000)\n\
-                     \x20 --max-wait MS    délai max entre un changement et la save (défaut 5000)\n\
-                     \x20 --ignore TEXTE   ignorer les paramètres dont le chemin contient TEXTE (répétable)\n\
+                     \x20 --debounce MS    attente sans activité avant de sauver (défaut 1000)\n\
+                     \x20 --max-wait MS    délai max entre une action et la save (défaut 5000)\n\
+                     \x20 --every MS       sauvegarde de sécurité sans activité (défaut 60000, 0 = jamais)\n\
                      \x20 --config FICHIER chemin de config.xml de Resolume\n\
-                     \x20 -v               afficher chaque changement détecté"
+                     \x20 -v               afficher chaque activité détectée"
                 );
                 std::process::exit(0);
             }
@@ -91,6 +93,7 @@ fn die(msg: &str) -> ! {
 
 mod icon;
 mod ui;
+mod watch;
 use ui::K;
 
 macro_rules! log {
@@ -198,207 +201,84 @@ fn http_post(host: &str, port: u16, path: &str, body: &str) -> std::io::Result<u
         .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidData, "réponse HTTP invalide"))
 }
 
-/// Récupère les ids de tous les paramètres d'un état complet de composition.
-fn collect_param_ids(v: &Value, out: &mut HashSet<u64>) {
-    match v {
-        Value::Object(m) => {
-            if m.contains_key("valuetype") {
-                if let Some(id) = m.get("id").and_then(Value::as_u64) {
-                    out.insert(id);
-                }
-            }
-            for x in m.values() {
-                collect_param_ids(x, out);
-            }
-        }
-        Value::Array(a) => a.iter().for_each(|x| collect_param_ids(x, out)),
-        _ => {}
-    }
-}
-
 // ───────────────────────────── État de la session ─────────────────────────────
-
-/// Compteur de fréquence pour repérer les paramètres animés (LFO, automation…)
-/// qui changent en continu sans action de l'utilisateur.
-struct Rate {
-    start: Instant,
-    count: u32,
-    hot: u8,
-}
-const RATE_WINDOW: Duration = Duration::from_secs(5);
-const RATE_HOT_COUNT: u32 = 25; // > 5 mises à jour / s …
-const RATE_HOT_WINDOWS: u8 = 3; // … pendant 15 s d'affilée → paramètre animé
 
 struct Session<'a> {
     cfg: &'a Cfg,
-    ws: WebSocket<TcpStream>,
-    params: HashSet<u64>,
-    got_full_state: bool,
     comp_name: String,
     original: Option<PathBuf>,
     pending_since: Option<Instant>,
     last_change: Instant,
-    last_cause: String,
-    changes: u32,
-    rates: HashMap<u64, Rate>,
-    muted: HashSet<u64>,
+    last_save: Instant,
+    retry_at: Instant,
     autosave: Option<PathBuf>,
     autosave_mtime: Option<SystemTime>,
     own_write_until: Instant,
+    /// Ctrl+S vu : l'original sera enregistré à cet instant, si ce n'est pas déjà fait.
+    user_save: Option<Instant>,
     warned: String,
 }
 
 impl<'a> Session<'a> {
-    fn connect(cfg: &'a Cfg) -> Result<Self, String> {
-        let addr = (cfg.host.as_str(), cfg.port)
-            .to_socket_addrs()
-            .map_err(|e| e.to_string())?
-            .next()
-            .ok_or("hôte introuvable")?;
-        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e| e.to_string())?;
-        stream.set_nodelay(true).ok();
-        let mut wcfg = WebSocketConfig::default();
-        wcfg.max_message_size = None; // l'état complet fait souvent > 16 Mo
-        wcfg.max_frame_size = None;
-        let url = format!("ws://{}:{}/api/v1", cfg.host, cfg.port);
-        let (ws, _) = tungstenite::client::client_with_config(url, stream, Some(wcfg))
-            .map_err(|e| format!("handshake WebSocket : {e}"))?;
-        ws.get_ref().set_read_timeout(Some(TICK)).map_err(|e| e.to_string())?;
-        Ok(Session {
+    fn new(cfg: &'a Cfg, comp_name: String) -> Self {
+        let now = Instant::now();
+        let mut s = Session {
             cfg,
-            ws,
-            params: HashSet::new(),
-            got_full_state: false,
-            comp_name: String::new(),
+            comp_name,
             original: None,
             pending_since: None,
-            last_change: Instant::now(),
-            last_cause: String::new(),
-            changes: 0,
-            rates: HashMap::new(),
-            muted: HashSet::new(),
+            last_change: now,
+            last_save: now,
+            retry_at: now,
             autosave: None,
             autosave_mtime: None,
-            own_write_until: Instant::now(),
+            own_write_until: now,
+            user_save: None,
             warned: String::new(),
-        })
-    }
-
-    fn run(&mut self) -> Result<(), String> {
-        loop {
-            match self.ws.read() {
-                Ok(Message::Text(t)) => self.on_text(&t)?,
-                Ok(Message::Close(_)) => return Err("Resolume a fermé la connexion".into()),
-                Ok(_) => {}
-                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-                Err(e) => return Err(e.to_string()),
-            }
-            self.tick();
-        }
-    }
-
-    fn send(&mut self, txt: String) -> Result<(), String> {
-        // `write` met en file d'attente ; un seul flush à la fin d'un lot.
-        self.ws.write(Message::Text(txt.into())).map_err(|e| e.to_string())
-    }
-
-    fn on_text(&mut self, t: &str) -> Result<(), String> {
-        // Chemin rapide : ce qui défile en continu (position des clips) n'est même pas parsé.
-        if t.len() < 4096 && self.cfg.ignore.iter().any(|p| t.contains(p.as_str())) {
-            return Ok(());
-        }
-        let v: Value = match serde_json::from_str(t) {
-            Ok(v) => v,
-            Err(_) => return Ok(()),
         };
-        match v.get("type").and_then(Value::as_str) {
-            Some("parameter_update") => self.on_param_update(&v),
-            Some(_) => {} // parameter_subscribed, sources_update, effects_update…
-            None if v.get("layers").is_some() || v.get("decks").is_some() => self.on_full_state(&v)?,
-            None => {}
-        }
-        Ok(())
+        log!(K::Ok, "Resolume trouvé · composition « {} »", s.comp_name);
+        s.refresh_paths(true);
+        s
     }
 
-    /// Resolume renvoie l'état complet à la connexion et à chaque changement de
-    /// structure (clip chargé, couche ajoutée, effet ajouté…).
-    fn on_full_state(&mut self, v: &Value) -> Result<(), String> {
-        if let Some(n) = v.pointer("/name/value").and_then(Value::as_str) {
-            self.comp_name = n.to_string();
-        }
-        let mut ids = HashSet::with_capacity(self.params.len().max(1024));
-        collect_param_ids(v, &mut ids);
-        let new: Vec<u64> = ids.difference(&self.params).copied().collect();
-        let structure_changed = self.got_full_state && ids != self.params;
-
-        for id in &new {
-            self.send(format!(r#"{{"action":"subscribe","parameter":"/parameter/by-id/{id}"}}"#))?;
-        }
-        self.ws.flush().map_err(|e| e.to_string())?;
-
-        if !self.got_full_state {
-            log!(K::Ok, "Connecté · composition « {} » · {} paramètres surveillés", self.comp_name, ui::thousands(ids.len()));
-            self.got_full_state = true;
-            self.refresh_paths(true);
-        } else if structure_changed {
-            self.mark_change("structure de la composition".into());
-        }
-        self.params = ids;
-        Ok(())
-    }
-
-    fn on_param_update(&mut self, v: &Value) {
-        let path = v.get("path").and_then(Value::as_str).unwrap_or("");
-        if path == "/composition/name" {
-            // Change à chaque save (Resolume renomme d'après le fichier) ou à l'ouverture d'une compo.
-            if let Some(n) = v.get("value").and_then(Value::as_str) {
-                if n != self.comp_name {
-                    self.comp_name = n.to_string();
-                    self.refresh_paths(false);
+    /// Jusqu'à la fermeture de Resolume.
+    fn run(&mut self, pid: u32) {
+        let mut watch = watch::Watch::default();
+        let mut look = Instant::now();
+        loop {
+            if watch.active(pid) {
+                self.mark_change();
+            }
+            if watch::ctrl_s(pid) {
+                // Le temps que Resolume finisse d'écrire.
+                self.user_save = Some(Instant::now() + Duration::from_millis(1000));
+            }
+            if look.elapsed() > Duration::from_millis(500) {
+                look = Instant::now();
+                match watch::arena() {
+                    Some(a) if a.pid == pid => {
+                        if a.comp != self.comp_name {
+                            self.comp_name = a.comp;
+                            self.refresh_paths(false);
+                        }
+                    }
+                    _ => return,
                 }
             }
-            return;
+            self.tick();
+            std::thread::sleep(TICK);
         }
-        if self.cfg.ignore.iter().any(|p| path.contains(p.as_str())) {
-            return;
-        }
-        let Some(id) = v.get("id").and_then(Value::as_u64) else { return };
-        if self.muted.contains(&id) || self.is_animated(id, path) {
-            return;
-        }
-        self.mark_change(path.to_string());
     }
 
-    fn is_animated(&mut self, id: u64, path: &str) -> bool {
+    fn mark_change(&mut self) {
         let now = Instant::now();
-        let r = self.rates.entry(id).or_insert(Rate { start: now, count: 0, hot: 0 });
-        let el = now - r.start;
-        if el >= RATE_WINDOW {
-            r.hot = if el < RATE_WINDOW * 2 && r.count >= RATE_HOT_COUNT { r.hot + 1 } else { 0 };
-            r.start = now;
-            r.count = 0;
-        }
-        r.count += 1;
-        if r.hot >= RATE_HOT_WINDOWS {
-            self.rates.remove(&id);
-            self.muted.insert(id);
-            log!(K::Info, "Paramètre animé ignoré désormais : {path}");
-            return true;
-        }
-        false
-    }
-
-    fn mark_change(&mut self, cause: String) {
-        let now = Instant::now();
-        if self.cfg.verbose {
-            log!(K::Dim, "changement : {cause}");
-        }
         if self.pending_since.is_none() {
             self.pending_since = Some(now);
+            if self.cfg.verbose {
+                log!(K::Dim, "activité dans Resolume");
+            }
         }
         self.last_change = now;
-        self.last_cause = cause;
-        self.changes += 1;
     }
 
     /// Recalcule le chemin de l'original et celui du fichier autosave d'après config.xml.
@@ -449,7 +329,6 @@ impl<'a> Session<'a> {
                 None
             }
             None => {
-                self.warned.clear();
                 Some((orig, auto))
             }
         }
@@ -467,6 +346,19 @@ impl<'a> Session<'a> {
         }
     }
 
+    fn save_original(&mut self, orig: &Path) {
+        match self.save_to(orig) {
+            Ok(d) => {
+                log!(K::Save, "Ctrl+S détecté → original enregistré : {} ({} ms)", orig.display(), d.as_millis());
+                self.pending_since = None;
+                self.last_save = Instant::now();
+            }
+            Err(e) => log!(K::Err, "Échec de l'enregistrement de l'original : {e}"),
+        }
+        self.user_save = None;
+        self.autosave_mtime = self.autosave.as_deref().and_then(mtime);
+    }
+
     fn tick(&mut self) {
         let now = Instant::now();
 
@@ -477,41 +369,46 @@ impl<'a> Session<'a> {
                 self.autosave_mtime = m;
                 if now >= self.own_write_until && m.is_some() {
                     if let Some(orig) = self.original.clone() {
-                        match self.save_to(&orig) {
-                            Ok(d) => {
-                                log!(K::Save, "Ctrl+S détecté → original enregistré : {} ({} ms)", orig.display(), d.as_millis());
-                                self.pending_since = None;
-                                self.changes = 0;
-                            }
-                            Err(e) => log!(K::Err, "Échec de l'enregistrement de l'original : {e}"),
-                        }
-                        self.autosave_mtime = mtime(&auto);
+                        self.save_original(&orig);
                     }
                 }
             }
         }
 
-        // 2) Autosave après une courte période calme (ou au plus tard après max-wait).
-        let Some(since) = self.pending_since else { return };
-        if now - self.last_change < self.cfg.debounce && now - since < self.cfg.max_wait {
+        // Un Ctrl+S tout proche d'un autosave se confond avec lui dans le fichier : la touche fait foi.
+        if self.user_save.is_some_and(|t| now >= t) {
+            self.user_save = None;
+            if let Some((orig, _)) = self.target_ok() {
+                self.save_original(&orig);
+            }
+        }
+
+        // 2) Autosave après une courte période calme (ou au plus tard après max-wait),
+        //    et de temps en temps même sans activité.
+        let due = match self.pending_since {
+            Some(since) => now - self.last_change >= self.cfg.debounce || now - since >= self.cfg.max_wait,
+            None => !self.cfg.every.is_zero() && now - self.last_save >= self.cfg.every,
+        };
+        if !due || now < self.retry_at {
             return;
         }
-        let Some((_, auto)) = self.target_ok() else {
-            self.pending_since = None;
-            return;
-        };
-        self.pending_since = None;
-        let (n, cause) = (self.changes, std::mem::take(&mut self.last_cause));
-        self.changes = 0;
+        let safety = self.pending_since.take().is_none();
+        self.last_save = now;
+        let Some((_, auto)) = self.target_ok() else { return };
         match self.save_to(&auto) {
             Ok(d) => {
                 self.autosave_mtime = mtime(&auto);
-                let extra = if n > 1 { format!(" (+{} autres)", n - 1) } else { String::new() };
-                log!(K::Save, "Autosave en {} ms · {cause}{extra}", d.as_millis());
+                self.warned.clear();
+                log!(K::Save, "Autosave en {} ms{}", d.as_millis(), if safety { " · sécurité" } else { "" });
             }
             Err(e) => {
-                log!(K::Err, "Échec de l'autosave : {e} · nouvel essai au prochain changement");
-                self.mark_change(cause);
+                let w = format!("Échec de l'autosave : {e}. Vérifiez Preferences > Webserver > Enable Webserver & REST API.");
+                if self.warned != w {
+                    log!(K::Err, "{w}");
+                    self.warned = w;
+                }
+                self.pending_since = Some(now);
+                self.retry_at = Instant::now() + Duration::from_secs(5);
             }
         }
     }
@@ -522,29 +419,71 @@ fn main() {
     ui::init();
     ui::intro(&[
         ("Webserver", format!("{}:{}", cfg.host, cfg.port)),
-        (
-            "Délai",
-            format!("{} ms après le dernier changement · max {} ms", cfg.debounce.as_millis(), cfg.max_wait.as_millis()),
-        ),
+        ("Délai", format!("{} ms après ta dernière action · max {} ms", cfg.debounce.as_millis(), cfg.max_wait.as_millis())),
+        ("Sécurité", if cfg.every.is_zero() { "désactivée".into() } else { format!("toutes les {} s sans action", cfg.every.as_secs()) }),
         ("Fichier", format!("<composition>{SUFFIX}.avc, à côté de l'original")),
         ("Quitter", "Ctrl+C ou fermer la fenêtre".into()),
     ]);
-    let mut waiting_logged = false;
+    let mut waiting = false;
     loop {
-        match Session::connect(&cfg) {
-            Ok(mut s) => {
-                waiting_logged = false;
-                if let Err(e) = s.run() {
-                    log!(K::Warn, "Déconnecté : {e}");
-                }
-            }
-            Err(e) => {
-                if !waiting_logged {
-                    log!(K::Info, "En attente de Resolume ({e}). Vérifiez Preferences > Webserver > Enable Webserver & REST API.");
-                    waiting_logged = true;
-                }
-            }
+        if let Some(a) = watch::arena() {
+            waiting = false;
+            Session::new(&cfg, a.comp).run(a.pid);
+            log!(K::Warn, "Resolume est fermé.");
+        } else if !waiting {
+            log!(K::Info, "En attente de Resolume.");
+            waiting = true;
         }
-        std::thread::sleep(Duration::from_secs(2));
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// Ctrl+S juste après un autosave : l'original est quand même enregistré, une seule fois.
+    #[test]
+    fn ctrl_s_right_after_an_autosave() {
+        let dir = std::env::temp_dir().join(format!("resolume_autosave_essai_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (orig, auto, xml) = (dir.join("a.avc"), dir.join("a_autosave.avc"), dir.join("config.xml"));
+        std::fs::write(&auto, "0").unwrap();
+        std::fs::write(&xml, format!("name=\"CurrentCompositionFile\" value=\"{}\"", auto.display())).unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let got: Arc<Mutex<Vec<String>>> = Default::default();
+        let (port, log, target) = (l.local_addr().unwrap().port(), got.clone(), auto.clone());
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let mut b = [0u8; 4096];
+                let mut t = String::new();
+                while !t.contains(".avc") {
+                    let n = s.read(&mut b).unwrap();
+                    t.push_str(&String::from_utf8_lossy(&b[..n]));
+                }
+                let name = t.rsplit('/').next().unwrap().to_string();
+                if name == "a_autosave.avc" {
+                    std::fs::write(&target, "auto").unwrap();
+                }
+                log.lock().unwrap().push(name);
+                s.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+            }
+        });
+        let ms = Duration::from_millis;
+        let cfg = Cfg { host: "127.0.0.1".into(), port, debounce: ms(0), max_wait: ms(0), every: ms(0), config_xml: xml, verbose: false };
+        let mut s = Session::new(&cfg, "a_autosave".into());
+        s.mark_change();
+        s.tick();
+        std::thread::sleep(ms(50));
+        std::fs::write(&auto, "ctrl+s").unwrap(); // Resolume écrit, dans la fenêtre d'un autosave
+        s.tick();
+        assert_eq!(*got.lock().unwrap(), ["a_autosave.avc"]);
+        s.user_save = Some(Instant::now());
+        s.tick();
+        s.tick();
+        assert_eq!(*got.lock().unwrap(), ["a_autosave.avc", "a.avc"]);
+        assert_eq!(s.original.as_deref(), Some(orig.as_path()));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
